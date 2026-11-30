@@ -1173,7 +1173,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "3.77.0";
+const APP_VERSION = "3.78.0";
 // Nome file sicuro anche per le stagioni "situazione al gg-mm-aaaa"
 const nomeFileStag = (x) => String(x || "").replace(/\s*·\s*situazione al\s*/, "_al_").replace(/[^\w.-]+/g, "_");
 const ACCOUNT_EMAIL = "torneodelpretefavreg@gmail.com"; // account Firebase dell'app: la password NON sta nel codice, la verifica Firebase
@@ -1212,6 +1212,202 @@ try {
     firebaseReady = true;
   }
 } catch(e) { console.warn("Firebase non inizializzato:", e); }
+
+/* ============================================================
+   MODALITÀ OFFLINE
+   - ogni nodo letto (on('value') o once('value')) viene salvato sul
+     dispositivo (IndexedDB): se all'avvio non c'è rete, l'app mostra
+     l'ultima copia;
+   - ogni scrittura (set/update/remove/push) entra in una coda salvata sul
+     dispositivo e ne esce solo quando Firebase conferma: se chiudi l'app
+     offline, alla riapertura con rete la coda viene reinviata;
+   - offline le scritture non restano "appese": l'app prosegue subito e
+     Firebase le invia appena torna la rete.
+   ============================================================ */
+const OFF = (() => {
+  const PFX = "futsal";
+  const K_Q = PFX + "_off_queue_v1";
+  const SESS = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  let cache = {}, meta = { ts: {} }, queue = [];
+  try { queue = JSON.parse(localStorage.getItem(K_Q) || "[]") || []; } catch (e) { queue = []; }
+  let connected = false, everConnected = false, offlineMode = false;
+  const subs = new Set(); const entries = new Set();
+  const notify = () => subs.forEach(f => { try { f(); } catch (e) {} });
+
+  // --- archivio sul dispositivo (IndexedDB: molto più capiente di localStorage)
+  const IDB = (() => {
+    let p = null;
+    const open = () => p || (p = new Promise((res, rej) => {
+      try {
+        const r = indexedDB.open(PFX + "_offline", 1);
+        r.onupgradeneeded = () => r.result.createObjectStore("kv");
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    }));
+    const tx = (mode, fn) => open().then(d => new Promise((res, rej) => {
+      const t = d.transaction("kv", mode); const st = t.objectStore("kv"); const rq = fn(st);
+      t.oncomplete = () => res(rq && rq.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    }));
+    return { get: k => tx("readonly", s => s.get(k)), put: (k, v) => tx("readwrite", s => s.put(v, k)) };
+  })();
+  const ready = IDB.get("cache").then(c => {
+    if (c && typeof c === "object") {
+      Object.keys(c.dati || {}).forEach(k => { if (!Object.prototype.hasOwnProperty.call(cache, k)) cache[k] = c.dati[k]; });
+      Object.keys((c.meta && c.meta.ts) || {}).forEach(k => { if (!meta.ts[k]) meta.ts[k] = c.meta.ts[k]; });
+    }
+  }).catch(e => console.warn("Archivio offline non disponibile", e));
+  let tSave = null;
+  const saveCache = () => { clearTimeout(tSave); tSave = setTimeout(() => {
+    ready.then(() => IDB.put("cache", { dati: cache, meta })).catch(e => console.warn("Salvataggio offline non riuscito", e));
+  }, 800); };
+  const saveQ = () => { try { localStorage.setItem(K_Q, JSON.stringify(queue)); } catch (e) { console.warn("Coda offline piena", e); } notify(); };
+
+  const clone = v => v == null ? null : JSON.parse(JSON.stringify(v));
+  const pathOf = ref => { try { return decodeURIComponent(new URL(ref.toString()).pathname).replace(/^\/+|\/+$/g, ""); } catch (e) { return ""; } };
+  const join = (a, b) => [a, b].filter(Boolean).join("/").replace(/\/+/g, "/").replace(/^\/|\/$/g, "");
+  const isUnder = (child, parent) => parent === "" || child === parent || child.startsWith(parent + "/");
+  const rel = (child, parent) => parent === "" ? child : child.slice(parent.length + 1);
+  const getAt = (obj, p) => { if (!p) return obj; let o = obj; for (const k of p.split("/")) { if (o == null || typeof o !== "object") return null; o = o[k]; } return o === undefined ? null : o; };
+  const setAt = (obj, p, v) => {
+    if (!p) return clone(v);
+    const root = (obj && typeof obj === "object") ? obj : {}; const ks = p.split("/"); let o = root;
+    ks.slice(0, -1).forEach(k => { if (!o[k] || typeof o[k] !== "object") o[k] = {}; o = o[k]; });
+    const last = ks[ks.length - 1];
+    if (v == null) { if (Array.isArray(o)) o[last] = null; else delete o[last]; } else o[last] = clone(v);
+    return root;
+  };
+  // valore conosciuto per un percorso: copia esatta oppure dentro un nodo padre salvato
+  const lookup = (p) => {
+    if (Object.prototype.hasOwnProperty.call(cache, p)) return { ok: true, v: cache[p] };
+    let best = null;
+    Object.keys(cache).forEach(A => { if (A !== p && isUnder(p, A) && (best === null || A.length > best.length)) best = A; });
+    return best === null ? { ok: false } : { ok: true, v: getAt(cache[best], rel(p, best)) };
+  };
+  const fakeSnap = (p, v) => ({ val: () => clone(v), exists: () => v != null, key: p.split("/").pop() || null, toJSON: () => clone(v),
+    child: (c) => fakeSnap(join(p, c), getAt(v, c)), hasChild: (c) => getAt(v, c) != null,
+    hasChildren: () => !!v && typeof v === "object" && Object.keys(v).length > 0,
+    numChildren: () => (v && typeof v === "object") ? Object.keys(v).length : 0,
+    forEach: (fn) => { if (v && typeof v === "object") { for (const k of Object.keys(v)) { if (fn(fakeSnap(join(p, k), v[k])) === true) return true; } } return false; } });
+  // applica una lista di [percorso, valore] alla copia locale e avvisa chi legge dalla copia
+  const applyLocal = (sets) => {
+    let toccato = false;
+    Object.keys(cache).forEach(P => {
+      sets.forEach(([S, v]) => {
+        if (isUnder(P, S)) { cache[P] = clone(getAt(v, rel(P, S))); toccato = true; }
+        else if (isUnder(S, P)) { cache[P] = setAt(cache[P], rel(S, P), v); toccato = true; }
+      });
+    });
+    if (toccato) saveCache();
+    entries.forEach(en => { if (en.locale && !en.got && sets.some(([S]) => isUnder(en.p, S) || isUnder(S, en.p))) en.fire(); });
+  };
+  const memorizza = (p, v) => { if (p.split("/").length < 2) return; cache[p] = v; meta.ts[p] = Date.now(); saveCache(); };
+
+  function installa(firebase, db) {
+    const R = firebase.database.Reference.prototype;
+    const oOn = R.on, oOff = R.off, oOnce = R.once, oSet = R.set, oUpd = R.update, oRem = R.remove, oPush = R.push;
+    const attesa = () => navigator.onLine === false || (everConnected && !connected) ? 0 : 2000;
+    R.on = function (ev, cb, err, ctx) {
+      const p = pathOf(this);
+      if (ev !== "value" || typeof cb !== "function" || p.startsWith(".info")) return oOn.apply(this, arguments);
+      const en = { p, got: false, locale: false, cb };
+      const wrapped = function (snap) {
+        en.got = true; en.locale = false;
+        cache[p] = snap.val(); meta.ts[p] = Date.now(); saveCache(); notify();
+        return cb.call(this, snap);
+      };
+      en.wrapped = wrapped;
+      en.fire = () => { const l = lookup(p); if (!l.ok) return; try { cb(fakeSnap(p, l.v)); } catch (e) { console.warn(e); } };
+      entries.add(en);
+      // se la rete non risponde in fretta (o non c'è), uso la copia salvata
+      const t0 = attesa();
+      setTimeout(() => ready.then(() => {
+        if (!en.got && entries.has(en) && lookup(p).ok) { en.locale = true; offlineMode = true; en.fire(); notify(); }
+      }), t0);
+      oOn.call(this, ev, wrapped, err, ctx);
+      return wrapped;
+    };
+    R.off = function (ev, cb) {
+      if (cb) entries.forEach(en => { if (en.wrapped === cb || en.cb === cb) entries.delete(en); });
+      else { const p = pathOf(this); entries.forEach(en => { if (en.p === p) entries.delete(en); }); }
+      return oOff.apply(this, arguments);
+    };
+    R.once = function (ev, cb, a3, a4) {
+      const p = pathOf(this);
+      if (ev !== "value" || p.startsWith(".info")) return oOnce.apply(this, arguments);
+      const net = oOnce.call(this, "value").then(snap => { memorizza(p, snap.val()); return snap; });
+      const locale = new Promise((res) => {
+        setTimeout(() => ready.then(() => {
+          const l = lookup(p);
+          if (l.ok && !connected) { offlineMode = true; notify(); res(fakeSnap(p, l.v)); }
+        }), attesa());
+      });
+      const pr = Promise.race([net, locale]);
+      if (typeof cb === "function") pr.then(s => cb(s), e => { if (typeof a3 === "function") a3(e); });
+      return pr;
+    };
+    const accoda = (sets, run, onComplete) => {
+      const op = { id: SESS + "_" + Math.random().toString(36).slice(2, 9), sess: SESS, ts: Date.now(), sets };
+      queue.push(op); saveQ(); applyLocal(sets);
+      const pr = run();
+      pr.then(() => { queue = queue.filter(x => x.id !== op.id); saveQ(); if (onComplete) { try { onComplete(null); } catch (e) {} } },
+              (e) => { queue = queue.filter(x => x.id !== op.id); saveQ(); if (onComplete) { try { onComplete(e); } catch (x) {} } });
+      if (connected) return pr;
+      // senza rete Firebase conferma solo quando torna online: non faccio aspettare l'app
+      pr.catch(() => {});
+      return Promise.race([pr, new Promise(r => setTimeout(r, navigator.onLine === false || everConnected || offlineMode ? 0 : 1500))]);
+    };
+    R.set = function (value, onComplete) { const p = pathOf(this); const me = this; const v = value === undefined ? null : value;
+      return accoda([[p, v]], () => oSet.call(me, value), onComplete); };
+    R.update = function (values, onComplete) { const p = pathOf(this); const me = this;
+      const sets = Object.entries(values || {}).map(([k, v]) => [join(p, k), v === undefined ? null : v]);
+      return accoda(sets, () => oUpd.call(me, values), onComplete); };
+    R.remove = function (onComplete) { const p = pathOf(this); const me = this; return accoda([[p, null]], () => oRem.call(me), onComplete); };
+    R.push = function (value, onComplete) {
+      if (value === undefined) return oPush.call(this);
+      const r = oPush.call(this); const pr = r.set(value, onComplete);
+      r.then = pr.then.bind(pr); r.catch = pr.catch.bind(pr); return r;
+    };
+    // stato della connessione + reinvio della coda rimasta da sessioni precedenti
+    let inviando = false;
+    const reinvia = () => {
+      if (inviando || !connected) return;
+      const user = (() => { try { return firebase.auth().currentUser; } catch (e) { return null; } })();
+      if (!user) return;
+      const vecchie = queue.filter(x => x.sess !== SESS); if (!vecchie.length) return;
+      inviando = true;
+      const up = {}; vecchie.forEach(op => op.sets.forEach(([p, v]) => { up[p || "/"] = v; }));
+      oUpd.call(db.ref(), up).then(() => {
+        const ids = new Set(vecchie.map(x => x.id)); queue = queue.filter(x => !ids.has(x.id)); saveQ();
+      }).catch(e => console.warn("Reinvio coda offline non riuscito", e)).finally(() => { inviando = false; });
+    };
+    oOn.call(db.ref(".info/connected"), "value", s => { connected = !!s.val(); if (connected) { everConnected = true; offlineMode = false; reinvia(); } notify(); });
+    try { firebase.auth().onAuthStateChanged(() => reinvia()); } catch (e) {}
+    window.addEventListener("online", notify); window.addEventListener("offline", notify);
+  }
+  const stato = () => {
+    const ts = Object.values(meta.ts || {}); const ultimo = ts.length ? Math.max(...ts) : null;
+    return { connected, everConnected, offlineMode, inCoda: queue.length, ultimo, online: navigator.onLine !== false };
+  };
+  return { installa, stato, subscribe: f => { subs.add(f); return () => subs.delete(f); } };
+})();
+if (firebaseReady) { try { OFF.installa(firebase, db); } catch (e) { console.warn("Modalità offline non attiva:", e); } }
+if ("serviceWorker" in navigator && location.protocol === "https:") {
+  window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(e => console.warn("Service worker non registrato", e)); });
+}
+
+/* indicatore in basso: offline / modifiche in attesa di invio */
+function OfflineBadge() {
+  const [s, setS] = React.useState(OFF.stato());
+  React.useEffect(() => { const u = OFF.subscribe(() => setS(OFF.stato())); const t = setInterval(() => setS(OFF.stato()), 5000); return () => { u(); clearInterval(t); }; }, []);
+  const offline = !s.connected && (s.offlineMode || !s.online || s.everConnected);
+  if (!offline && !s.inCoda) return null;
+  const quando = s.ultimo ? new Date(s.ultimo).toLocaleString("it-IT", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+  return <div style={{ position: "fixed", left: 12, bottom: "calc(12px + env(safe-area-inset-bottom))", zIndex: 9000, background: offline ? "#7a4b12" : "#1f4f8f", color: "#fff",
+    fontSize: 12, padding: "6px 11px", borderRadius: 999, boxShadow: "0 2px 8px rgba(0,0,0,.25)", maxWidth: "80vw", pointerEvents: "none" }}>
+    {offline ? <>● Offline · dati del {quando}{s.inCoda ? ` · ${s.inCoda} modific${s.inCoda === 1 ? "a" : "he"} da inviare` : ""}</>
+             : <>↻ Invio di {s.inCoda} modific{s.inCoda === 1 ? "a" : "he"} in corso…</>}
+  </div>;
+}
 
 // ============================================================
 // PROTEZIONE DELLE SCRITTURE SULLE STAGIONI
@@ -1582,6 +1778,7 @@ function Login({ onLogin }) {
       <form className="login-card" onSubmit={submit}>
         <div className="logo">Futsal Fabbrico ASD</div>
         <div className="tag">Contabilità · Stagione {STAGIONE_DEFAULT}</div>
+        {typeof navigator !== "undefined" && navigator.onLine === false && <div className="err" style={{background:"#fff4e0", color:"#7a4b12", borderColor:"transparent"}}>Sei offline: per entrare la prima volta serve la rete. Se avevi scelto "Resta connesso", riapri l'app e trovi gli ultimi dati salvati.</div>}
         {err && <div className="err">{err}</div>}
         <div className="field">
           <label>Password</label>
@@ -21304,7 +21501,7 @@ function AuthGate() {
   }, []);
   if (user === undefined) return <div className="login-shell"><div className="login-card"><div className="tag">Caricamento…</div></div></div>;
   if (!user) return <Login onLogin={() => {}} />;
-  return <App />;
+  return <><App /><OfflineBadge /></>;
 }
 ReactDOM.createRoot(document.getElementById("root")).render(<AuthGate />);
 </script>
