@@ -1173,7 +1173,7 @@ const { useState, useEffect, useMemo, useCallback, useRef } = React;
 // ============================================================
 // CONFIG
 // ============================================================
-const APP_VERSION = "3.78.0";
+const APP_VERSION = "3.79.0";
 // Nome file sicuro anche per le stagioni "situazione al gg-mm-aaaa"
 const nomeFileStag = (x) => String(x || "").replace(/\s*·\s*situazione al\s*/, "_al_").replace(/[^\w.-]+/g, "_");
 const ACCOUNT_EMAIL = "torneodelpretefavreg@gmail.com"; // account Firebase dell'app: la password NON sta nel codice, la verifica Firebase
@@ -5010,6 +5010,11 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
   const [tab, setTab] = useState("cron"); // cron | mastrino
   const [contoMastrino, setContoMastrino] = useState("");
   const [filterBu, setFilterBu] = useState(""); // "" = tutte le BU
+  // Ordine di visualizzazione: crescente (dal più vecchio) o decrescente (dal più recente).
+  // Il saldo progressivo del mastrino resta calcolato in ordine cronologico.
+  const [ordine, setOrdineRaw] = useState(() => { try { return localStorage.getItem("lg_ordine") === "desc" ? "desc" : "asc"; } catch (e) { return "asc"; } });
+  const setOrdine = (o) => { setOrdineRaw(o); try { localStorage.setItem("lg_ordine", o); } catch (e) {} };
+  const ord = (arr) => ordine === "desc" ? [...arr].reverse() : arr;
 
   const contiMap = useMemo(() => {
     const m = {};
@@ -5140,6 +5145,11 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
       </div>
 
       <div className="filters" style={{marginBottom:14}}>
+        <span className="label">Ordine:</span>
+        <div className="tes-chips" style={{margin:0}}>
+          <button type="button" className={"tes-chip" + (ordine === "asc" ? " on" : "")} onClick={() => setOrdine("asc")}>↑ Crescente</button>
+          <button type="button" className={"tes-chip" + (ordine === "desc" ? " on" : "")} onClick={() => setOrdine("desc")}>↓ Decrescente</button>
+        </div>
         <span className="label">Business Unit:</span>
         <select value={filterBu} onChange={e => setFilterBu(e.target.value)} style={{maxWidth:280}}>
           <option value="">Tutte le BU</option>
@@ -5206,7 +5216,7 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
               </tr>
             </thead>
             <tbody>
-              {scrittureView.map((s, idx) => (
+              {ord(scrittureView).map((s, idx) => (
                 <React.Fragment key={idx}>
                   {s.righe.map((r, ri) => (
                     <tr key={`${idx}-${ri}`} style={ri === 0 ? {borderTop: s.composta ? "2px solid #7c3aed" : "2px solid var(--rule-2)"} : {}}>
@@ -5299,7 +5309,7 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
                 </div>
               </div>
 
-              {mastrinoPerMese.gruppi.filter(g => g.righe.length > 0).map((g, gi) => (
+              {ord(mastrinoPerMese.gruppi.filter(g => g.righe.length > 0)).map((g, gi) => (
                 <div key={g.key} style={{
                   marginBottom: 28,
                   background: gi % 2 === 0 ? "var(--panel)" : "var(--panel-2)",
@@ -5330,7 +5340,7 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
                   </div>
                   {/* Telefono: righe compatte, niente tabella larga */}
                   <div className="only-m">
-                    {g.righe.map((r, i) => (
+                    {ord(g.righe).map((r, i) => (
                       <div key={i} className="lg-riga" style={r.apertura ? {background:"#fdf8e6"} : {}}>
                         <div className="lg-sx">
                           <div className="lg-desc">{r.descrizione || "—"}{r.apertura && <span className="pill" style={{marginLeft:6, fontSize:10, background:"#f4ebd7", borderColor:"#e6d5a8", color:"#7a5a1d"}}>apertura</span>}</div>
@@ -5354,7 +5364,7 @@ function PageLibroGiornale({ conti, movimenti, saldiIniziali }) {
                       </tr>
                     </thead>
                     <tbody>
-                      {g.righe.map((r, i) => (
+                      {ord(g.righe).map((r, i) => (
                         <tr key={i} style={r.apertura ? {background:"#fdf8e6"} : {}}>
                           <td>{fmtDate(r.data)}</td>
                           <td>{r.descrizione}{r.apertura && <span className="pill" style={{marginLeft:8, fontSize:10, background:"#f4ebd7", borderColor:"#e6d5a8", color:"#7a5a1d"}}>apertura</span>}</td>
